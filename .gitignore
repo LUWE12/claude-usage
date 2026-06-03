@@ -1,0 +1,4 @@
+# runtime usage records (regenerated on every status-line render)
+data/
+# atomic-write temp files
+.*.tmp
