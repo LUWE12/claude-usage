@@ -21,7 +21,12 @@ assert_eq "age missing -> dash" "—" "$(dash_age 1000 "")"
 # ── dash_meter LABEL PCT RESET NOW USE_COLOR(0) ──
 # pct is right-aligned to a fixed width (3 digits + %) so columns line up
 assert_eq "meter pct + future reset" "5h ▕██░░░░▏  25% ↻ 1h1m" "$(dash_meter 5h 25 4661 1000 0)"
-assert_eq "meter past reset -> 0%, no countdown" "5h ▕░░░░░░▏   0%" "$(dash_meter 5h 25 500 1000 0)"
+# A resets_at in the past means the snapshot is STALE (the window already reset, but
+# Claude only refreshes rate_limits on an API response — a running/stuck session keeps
+# sending the frozen, old numbers). Show the last-known % flagged stale, NEVER a
+# fabricated 0%, and no countdown (the new window is unknown until a fresh response).
+assert_eq "meter stale (past reset) -> last-known %, marker, no countdown" "5h ▕██░░░░▏  25% ⋯stale" "$(dash_meter 5h 25 500 1000 0)"
+assert_not_contains "meter stale never fabricates 0%" "$(dash_meter 5h 25 500 1000 0)" " 0%"
 assert_eq "meter no data -> dash" "5h —" "$(dash_meter 5h -1 -1 1000 0)"
 assert_eq "meter pct, no reset" "7d ▕███░░░▏  53%" "$(dash_meter 7d 53 -1 1000 0)"
 
@@ -38,9 +43,13 @@ wk_future="$(TZ=UTC LC_ALL=C dash_meter 7d 53 1700000000 1699913600 0 1)"
 assert_contains "weekly keeps pct" "$wk_future" "53%"
 assert_contains "weekly shows countdown" "$wk_future" "↻ 1d0h"
 assert_contains "weekly shows weekday+time" "$wk_future" "Tue 22:13"
+# A past weekly reset is impossible for live data (a weekly window always resets in
+# the future), so it is a definitive staleness signal -> show last-known %, flagged
+# stale, with NO fabricated 0% and NO countdown/time.
 wk_rolled="$(TZ=UTC LC_ALL=C dash_meter 7d 53 1700000000 1700000100 0 1)"
-assert_contains "weekly rollover -> 0%" "$wk_rolled" "0%"
-assert_contains "weekly rollover still shows a time" "$wk_rolled" "Tue 22:13"
+assert_eq "weekly stale -> last-known %, marker, no time" "7d ▕███░░░▏  53% ⋯stale" "$wk_rolled"
+assert_not_contains "weekly stale: no fabricated 0%" "$wk_rolled" " 0%"
+assert_not_contains "weekly stale: no countdown/clock" "$wk_rolled" "Tue 22:13"
 
 # ── column alignment: fixed-width pct -> the ↻ lines up regardless of pct value ──
 m_lo="$(dash_meter 5h 5 4661 1000 0)"; m_hi="$(dash_meter 5h 100 4661 1000 0)"

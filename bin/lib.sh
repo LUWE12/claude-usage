@@ -93,6 +93,25 @@ write_record() {
   atomic_write "$dd/$label.json" "$json"
 }
 
+# should_persist EXISTING_JSON INCOMING_5H_RESET NOW [STALE_TTL=90] -> exit 0 (write) / 1 (skip).
+# Guards data/<label>.json against a stale snapshot clobbering a fresher one when two
+# sessions share an account (both write the same file). Skip the write ONLY when the
+# existing record is still being actively maintained (updated within STALE_TTL) AND
+# reflects a LATER 5h window than the incoming snapshot. A null/absent incoming reset
+# (e.g. a payload with no rate_limits, or malformed input) counts as oldest, so it can
+# never overwrite real data. Existing record missing/old/unparseable -> always write.
+should_persist() {
+  local ej="${1:-}" inc now ttl eupd ereset age
+  inc="$(int "${2:-0}")"; now="$(int "${3:-0}")"; ttl="$(int "${4:-90}")"
+  [ -n "$ej" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  IFS=$'\t' read -r eupd ereset < <(printf '%s' "$ej" | jq -r '[.updated_at//-1, .five_hour.resets_at//-1] | @tsv' 2>/dev/null)
+  eupd="$(int "$eupd")"; ereset="$(int "$ereset")"
+  age=$(( now - eupd )); [ "$age" -lt 0 ] && age=0
+  [ "$eupd" -gt 0 ] && [ "$age" -le "$ttl" ] && [ "$ereset" -gt "$inc" ] && return 1
+  return 0
+}
+
 # ── visible-width padding (so dashboard columns line up under colored bars) ──
 # Strip ESC[…m color sequences in pure bash (no sed), so ${#…} measures display
 # columns rather than ANSI bytes.
@@ -155,27 +174,26 @@ fmt_reset_clock() {
 
 # dash_meter LABEL PCT RESET NOW [USE_COLOR=1] [WEEKLY=0] -> e.g.
 #   5h: "5h ▕██░░░░▏ 25% ↻ 1h1m"        7d: "7d ▕███░░░▏ 53% ↻ 4d15h · Wed 09:00"
-# Non-weekly (5h): a resets_at in the past means the window rolled over with no
-# usage since -> 0% and no countdown (it's anchored to your first message).
-# Weekly (7d): resets on a fixed cadence, so a past reset is rolled forward to the
-# next one and ALWAYS shown as countdown + absolute weekday/time.
+# A resets_at in the FUTURE renders pct + countdown (7d also appends the absolute
+# weekday/time). A resets_at in the PAST means the snapshot is STALE: Claude only
+# refreshes rate_limits on an API response, so a running/stuck (or recently closed)
+# session keeps reporting the frozen, already-expired window. We then show the
+# LAST-KNOWN % flagged "⋯stale" — never a fabricated 0% — and drop the countdown (the
+# new window is unknown until a fresh response). A missing pct renders "—".
 dash_meter() {
-  local lbl="$1" pct="${2:-}" reset="${3:-}" now="$4" uc="${5:-1}" weekly="${6:-0}" rs="" clock="" delta eff out
+  local lbl="$1" pct="${2:-}" reset="${3:-}" now="$4" uc="${5:-1}" weekly="${6:-0}" rs="" clock="" delta stale=0 out cd
   case "$reset" in ""|null|-1) reset="" ;; esac
   if [ -n "$reset" ] && [ "$(int "$reset")" -gt 0 ] 2>/dev/null; then
-    if [ "$weekly" = 1 ]; then
-      [ "$(int "$reset")" -le "$(int "$now")" ] && pct=0   # rolled over -> usage since is 0
-      eff="$(next_weekly "$reset" "$now")"
-      delta=$(( $(int "$eff") - $(int "$now") )); [ "$delta" -gt 0 ] && rs="$(fmt_dur "$delta")"
-      clock="$(fmt_reset_clock "$eff")"
+    if [ "$(int "$reset")" -le "$(int "$now")" ]; then
+      stale=1                                            # window already reset -> frozen/old snapshot, not a real 0%
     else
-      delta=$(( $(int "$reset") - $(int "$now") ))
-      if [ "$delta" -le 0 ]; then pct=0; else rs="$(fmt_dur "$delta")"; fi
+      delta=$(( $(int "$reset") - $(int "$now") )); [ "$delta" -gt 0 ] && rs="$(fmt_dur "$delta")"
+      [ "$weekly" = 1 ] && clock="$(fmt_reset_clock "$reset")"
     fi
   fi
   # Fixed-width fields so dashboard columns line up: pct right-aligned to 3 digits,
   # and (for the weekly window, where a date follows) the countdown padded to 6.
-  local cd="$rs"; [ "$weekly" = 1 ] && [ -n "$rs" ] && cd="$(printf '%-6s' "$rs")"
+  cd="$rs"; [ "$weekly" = 1 ] && [ -n "$rs" ] && cd="$(printf '%-6s' "$rs")"
   case "$pct" in
     ""|null|-1)
       if [ "$uc" = 1 ]; then out="${GREY}${lbl}${R} ${GREY}—${R}"; else out="${lbl} —"; fi ;;
@@ -184,12 +202,18 @@ dash_meter() {
         local pctf; pctf="$(printf '%3d' "$(int "$pct")")%"
         if [ "$uc" = 1 ]; then
           out="${GREY}${lbl}${R} $(bar "$pct" 6) $(sevcol "$pct")${pctf}${R}"
-          [ -n "$rs" ]    && out="${out} ${GREY}↻ ${cd}${R}"
-          [ -n "$clock" ] && out="${out} ${GREY}· ${clock}${R}"
+          if [ "$stale" = 1 ]; then out="${out} ${GREY}⋯stale${R}"
+          else
+            [ -n "$rs" ]    && out="${out} ${GREY}↻ ${cd}${R}"
+            [ -n "$clock" ] && out="${out} ${GREY}· ${clock}${R}"
+          fi
         else
           out="${lbl} $(bar_plain "$pct" 6) ${pctf}"
-          [ -n "$rs" ]    && out="${out} ↻ ${cd}"
-          [ -n "$clock" ] && out="${out} · ${clock}"
+          if [ "$stale" = 1 ]; then out="${out} ⋯stale"
+          else
+            [ -n "$rs" ]    && out="${out} ↻ ${cd}"
+            [ -n "$clock" ] && out="${out} · ${clock}"
+          fi
         fi
       elif [ "$uc" = 1 ]; then out="${GREY}${lbl}${R} ${GREY}—${R}"
       else out="${lbl} —"; fi ;;

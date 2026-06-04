@@ -82,4 +82,20 @@ assert_eq "pad_visible plain to width" "ab   " "$(pad_visible ab 5)"
 assert_eq "pad_visible no-op when too long" "abcdef" "$(pad_visible abcdef 4)"
 assert_eq "pad_visible counts visible width, not ANSI bytes" "${esc}[90mab${esc}[0m   " "$(pad_visible "${esc}[90mab${esc}[0m" 5)"
 
+# ── should_persist: "freshest wins" write gate ──
+# A 2nd session on the SAME account writes the same data/<label>.json. A session
+# whose 5h window already reset (stale snapshot) must not clobber a recent record
+# that still has a live (future-reset) window. should_persist EXISTING_JSON
+# INCOMING_5H_RESET NOW [STALE_TTL] -> exit 0 (write) / 1 (skip).
+sp_now=1000000
+fresh_existing="{\"updated_at\":$((sp_now-5)),\"five_hour\":{\"resets_at\":$((sp_now+3000))}}"
+old_existing="{\"updated_at\":$((sp_now-5)),\"five_hour\":{\"resets_at\":$((sp_now-3000))}}"
+unmaintained="{\"updated_at\":$((sp_now-1000)),\"five_hour\":{\"resets_at\":$((sp_now+3000))}}"
+should_persist "" "$((sp_now+1))" "$sp_now" 90;            assert_eq "persist when no existing record" "0" "$?"
+should_persist "$fresh_existing" "$((sp_now-3000))" "$sp_now" 90; assert_eq "skip: existing recent + fresher (later reset)" "1" "$?"
+should_persist "$old_existing" "$((sp_now+3000))" "$sp_now" 90;   assert_eq "persist: incoming fresher than existing" "0" "$?"
+should_persist "$fresh_existing" "$((sp_now+3000))" "$sp_now" 90; assert_eq "persist: equal reset -> last-writer-wins" "0" "$?"
+should_persist "$unmaintained" "$((sp_now-3000))" "$sp_now" 90;   assert_eq "persist: existing fresher but unmaintained (stale updated_at)" "0" "$?"
+should_persist "$fresh_existing" "-1" "$sp_now" 90;       assert_eq "skip: incoming has no rate_limits, existing recent+real" "1" "$?"
+
 assert_summary "lib"

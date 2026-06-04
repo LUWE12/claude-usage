@@ -25,6 +25,15 @@ assert_contains() { # <desc> <haystack> <needle>
   esac
 }
 
+assert_not_contains() { # <desc> <haystack> <needle>
+  local desc="$1" hay="$2" needle="$3"
+  case "$hay" in
+    *"$needle"*) FAIL=$((FAIL + 1))
+       printf '  FAIL %s\n         [%s]\n         should NOT contain [%s]\n' "$desc" "$hay" "$needle" ;;
+    *) PASS=$((PASS + 1)); printf '  ok   %s\n' "$desc" ;;
+  esac
+}
+
 assert_matches() { # <desc> <string> <extended-regex>
   local desc="$1" s="$2" re="$3"
   if printf '%s' "$s" | grep -qE "$re"; then

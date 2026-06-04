@@ -30,6 +30,29 @@ assert_contains "render shows ctx" "$out" "ctx"
 # (c) the 7d window shows the weekly reset as weekday + time (like the dashboard)
 assert_matches "render shows 7d weekday+time" "$out" '· (Mon|Tue|Wed|Thu|Fri|Sat|Sun) [0-9][0-9]:[0-9][0-9]'
 
+# (d) a STALE snapshot (window already reset: resets_at in the past) renders the
+# last-known % flagged stale on the live line too — never a fabricated 0%.
+st_reset=$((now - 100))
+stale_payload="{\"workspace\":{\"current_dir\":\"/tmp\"},\"session_id\":\"s\",\"rate_limits\":{\"five_hour\":{\"used_percentage\":5,\"resets_at\":$st_reset},\"seven_day\":{\"used_percentage\":51,\"resets_at\":$st_reset}}}"
+stale_out="$(printf '%s' "$stale_payload" | CLAUDE_USAGE_DIR="$tmpd" COLUMNS=200 bash "$SL" stalelbl)"
+assert_contains "stale line shows last-known 5h %" "$stale_out" "5%"
+assert_contains "stale line shows stale marker" "$stale_out" "⋯stale"
+assert_not_contains "stale line does not fabricate 0%" "$stale_out" " 0%"
+
+# (e) writer "freshest wins": a stale snapshot must not clobber a recent, fresher
+# record for the same account (a 2nd session in another project window).
+gated="$(mktemp -d)"
+printf '{"label":"race","updated_at":%s,"five_hour":{"used_percentage":13,"resets_at":%s},"seven_day":{"used_percentage":67,"resets_at":%s},"context_window":{"used":null,"limit":null,"used_percentage":null}}\n' \
+  "$now" "$((now + 3000))" "$((now + 200000))" > "$gated/race.json"
+stale_race="{\"workspace\":{\"current_dir\":\"/tmp\"},\"session_id\":\"x\",\"rate_limits\":{\"five_hour\":{\"used_percentage\":32,\"resets_at\":$((now - 3000))},\"seven_day\":{\"used_percentage\":47,\"resets_at\":$((now + 200000))}}}"
+printf '%s' "$stale_race" | CLAUDE_USAGE_DIR="$gated" COLUMNS=200 bash "$SL" race >/dev/null
+assert_eq "stale write did NOT clobber fresh 5h pct" "13" "$(jq -r .five_hour.used_percentage "$gated/race.json" 2>/dev/null)"
+assert_eq "stale write did NOT clobber fresh 5h reset" "$((now + 3000))" "$(jq -r .five_hour.resets_at "$gated/race.json" 2>/dev/null)"
+fresh_race="{\"workspace\":{\"current_dir\":\"/tmp\"},\"session_id\":\"y\",\"rate_limits\":{\"five_hour\":{\"used_percentage\":15,\"resets_at\":$((now + 4000))},\"seven_day\":{\"used_percentage\":68,\"resets_at\":$((now + 200000))}}}"
+printf '%s' "$fresh_race" | CLAUDE_USAGE_DIR="$gated" COLUMNS=200 bash "$SL" race >/dev/null
+assert_eq "fresh write DOES update 5h pct" "15" "$(jq -r .five_hour.used_percentage "$gated/race.json" 2>/dev/null)"
+rm -rf "$gated"
+
 # never errors: garbage stdin still exits 0 and persists a null record
 combined="$(printf 'not json at all' | CLAUDE_USAGE_DIR="$tmpd" COLUMNS=200 bash "$SL" junk; printf 'rc=%s' "$?")"
 assert_contains "garbage stdin exits 0" "$combined" "rc=0"

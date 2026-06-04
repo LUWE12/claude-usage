@@ -88,11 +88,17 @@ fi
 [ -z "$dir" ] && dir="$PWD"
 
 # ── persist for the dashboard (best-effort; a failed write never breaks the line) ──
-if [ -n "$record" ]; then
-  atomic_write "$DATA_DIR/$label.json" "$record" >/dev/null 2>&1 || true
-else
-  # malformed/empty payload -> still record an all-null row so the dashboard shows "—"
-  write_record "$DATA_DIR" "$label" "$now" -1 -1 -1 -1 >/dev/null 2>&1 || true
+# "freshest wins": when two sessions share an account (both write this file), a stale
+# snapshot (5h window already reset) must not clobber a recent, fresher record. A
+# malformed/empty payload (fh_reset=-1) counts as oldest, so it can't wipe good data.
+existing_json="$(cat "$DATA_DIR/$label.json" 2>/dev/null || true)"
+if should_persist "$existing_json" "$fh_reset" "$now"; then
+  if [ -n "$record" ]; then
+    atomic_write "$DATA_DIR/$label.json" "$record" >/dev/null 2>&1 || true
+  else
+    # malformed/empty payload -> record an all-null row so the dashboard shows "—"
+    write_record "$DATA_DIR" "$label" "$now" -1 -1 -1 -1 >/dev/null 2>&1 || true
+  fi
 fi
 
 # Per-session, per-uid git cache (session_id is stable per session, unlike $$).
@@ -178,28 +184,30 @@ else
 fi
 
 # ── usage meters (each returns "plain<US>colored") ───────────────────────────
-# rate_limits only refresh on an API response, so a resets_at still in the past
-# means the window rolled over with no usage since -> show 0% and no countdown.
-# weekly=1 (7d) rolls a past reset forward to the next scheduled one and appends
-# the absolute weekday/time, mirroring the dashboard. 5h stays anchored-to-first-
-# message: rolled over -> 0% and no countdown.
-usage_seg() { local lbl="$1" pct="$2" reset="$3" weekly="${4:-0}" p c rs="" clock="" delta eff
+# rate_limits only refresh on an API response. A resets_at in the FUTURE renders
+# pct + countdown (7d also appends the absolute weekday/time). A resets_at in the
+# PAST means the snapshot is STALE (a running/stuck session keeps reporting the
+# frozen, already-expired window) -> show the last-known % flagged "⋯stale", never a
+# fabricated 0%, and drop the countdown. Mirrors dash_meter in lib.sh so the live
+# line and the dashboard render identically.
+usage_seg() { local lbl="$1" pct="$2" reset="$3" weekly="${4:-0}" p c rs="" clock="" delta stale=0
   if [ -n "$reset" ] && [ "$(int "$reset")" -gt 0 ] 2>/dev/null; then
-    if [ "$weekly" = 1 ]; then
-      [ "$(int "$reset")" -le "$now" ] && pct=0
-      eff="$(next_weekly "$reset" "$now")"
-      delta=$(( $(int "$eff") - now )); [ "$delta" -gt 0 ] && rs="$(fmt_dur "$delta")"
-      clock="$(fmt_reset_clock "$eff")"
+    if [ "$(int "$reset")" -le "$now" ]; then
+      stale=1
     else
-      delta=$(( $(int "$reset") - now ))
-      if [ "$delta" -le 0 ]; then pct=0; else rs="$(fmt_dur "$delta")"; fi
+      delta=$(( $(int "$reset") - now )); [ "$delta" -gt 0 ] && rs="$(fmt_dur "$delta")"
+      [ "$weekly" = 1 ] && clock="$(fmt_reset_clock "$reset")"
     fi
   fi
   if [ -n "$pct" ] && [ "$pct" != "-1" ] && [ "$(int "$pct")" -ge 0 ] 2>/dev/null; then
     p="${lbl} $(bar_plain "$pct" 6) $(int "$pct")%"
     c="${GREY}${lbl}${R} $(bar "$pct" 6) $(sevcol "$pct")$(int "$pct")%${R}"
-    if [ -n "$rs" ];    then p="${p} ↻ ${rs}";   c="${c} ${GREY}↻ ${rs}${R}"; fi
-    if [ -n "$clock" ]; then p="${p} · ${clock}"; c="${c} ${GREY}· ${clock}${R}"; fi
+    if [ "$stale" = 1 ]; then
+      p="${p} ⋯stale"; c="${c} ${GREY}⋯stale${R}"
+    else
+      if [ -n "$rs" ];    then p="${p} ↻ ${rs}";   c="${c} ${GREY}↻ ${rs}${R}"; fi
+      if [ -n "$clock" ]; then p="${p} · ${clock}"; c="${c} ${GREY}· ${clock}${R}"; fi
+    fi
   else p="${lbl} —"; c="${GREY}${lbl}${R} ${GREY}—${R}"; fi
   printf '%s\x1f%s' "$p" "$c"; }
 IFS=$'\x1f' read -r fh_plain fh_seg < <(usage_seg 5h "$fh_pct" "$fh_reset")
