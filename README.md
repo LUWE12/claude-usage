@@ -37,18 +37,28 @@ bin/dashboard.sh --no-color   # or set NO_COLOR=1
 claude usage  ·  Wed 01:53:13
 
   1. lw       5h ▕░░░░░░▏   5% ↻ 3h16m   │  7d ▕█░░░░░▏   9% ↻ 4d12h  · Sun 15:02    ⟳ just now
-  2. rw       5h ▕░░░░░░▏   0%           │  7d ▕░░░░░░▏   0% ↻ 6d22h  · Wed 00:59    ⟳ just now
+  2. rw       5h ▕░░░░░░▏   5% ⋯stale    │  7d ▕███░░░▏  51% ⋯stale                  ⟳ just now
   3. mw       5h ▕██████▏ 100% ↻ 3h56m   │  7d ▕██░░░░▏  38% ↻ 4d20h  · Sun 22:59    ⟳ just now
 ```
 
 Percentages are right-aligned to a fixed width so the `↻` reset and `·` weekday/time
 columns line up across rows. The 7d weekday/time also shows on the live status line.
 
-The two windows reset differently. **5h** is anchored to your first message, so once it
-rolls over (an idle session, like rw above) it shows `0%` with no countdown — there's no
-next reset until you send a message. **7d** resets on a fixed weekly cadence, so a stale
-reset is rolled forward to the next one and always shown as a countdown **plus** the
-absolute weekday + time (local), e.g. `↻ 6d22h · Wed 09:00`.
+A window whose reset is in the **future** shows its `%` plus a countdown (7d also
+appends the absolute weekday + time, e.g. `↻ 6d22h · Wed 09:00`).
+
+**Stale data (`⋯stale`).** Claude only refreshes `rate_limits` on an API response, so a
+running-but-stuck session (or one sitting idle) keeps reporting a *frozen* snapshot whose
+`resets_at` has already passed. Rather than fabricate a misleading `0%`, a window with a
+past reset shows its **last-known %** flagged `⋯stale`, with no countdown (the new window
+is unknown until a fresh response refreshes it). A **7d** reset in the past is proof of
+staleness on its own — a live weekly window always resets in the future (rw above).
+
+**Freshest wins.** Two sessions on the *same* account (e.g. two project windows) both
+write the same `data/<label>.json`. The collector won't let a stale snapshot — one whose
+5h window has already reset — clobber a recently-written record that still holds a live,
+future-reset window, so the dashboard tracks the freshest reading instead of flickering
+between the two.
 
 Env: `CLAUDE_USAGE_DIR` (data dir, default `<repo>/data`),
 `CLAUDE_USAGE_ACCOUNTS` (accounts to always list, default `"lw rw mw"`;
@@ -68,6 +78,16 @@ In `<CLAUDE_CONFIG_DIR>/settings.json`:
 
 `refreshInterval` lets the line (and the persisted reset countdown) update while
 the session is idle.
+
+## Profile gotchas (non-default `CLAUDE_CONFIG_DIR`)
+
+The `remember` plugin hardcodes `~/.claude/projects/` for session transcripts, so
+under `.claude-rw`/`.claude-mw` its autonomous saves silently no-op. After plugin
+install/update, patch `<config-dir>/plugins/cache/claude-plugins-official/remember/*/`:
+replace `$HOME/.claude/projects` with `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects`
+in `scripts/{post-tool-hook,save-session,session-start-hook}.sh`, and honor
+`os.environ.get("CLAUDE_CONFIG_DIR")` in `pipeline/extract.py`. Symptom when
+reverted: no `.remember/today-*.md`, stale `.remember/tmp/last-save.json`.
 
 ## Limitation
 
